@@ -1,0 +1,368 @@
+name: Sync & Release macOS 11 Build
+
+on:
+  schedule:
+    # Check upstream pingdotgg/t3code for new stable releases every 6 hours.
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream release tag to build (e.g. v0.1.16). Leave blank for latest stable."
+        required: false
+        type: string
+      force:
+        description: "Rebuild and overwrite the release even if this tag is already published"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: macos11-sync-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: pingdotgg/t3code
+  ELECTRON_MACOS11_VERSION: "37.10.3"
+
+jobs:
+  check_upstream:
+    name: Check upstream release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_release: ${{ steps.check.outputs.should_release }}
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+      upstream_url: ${{ steps.check.outputs.upstream_url }}
+      upstream_name: ${{ steps.check.outputs.upstream_name }}
+    steps:
+      - id: check
+        name: Query upstream pingdotgg/t3code release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_TAG" ]]; then
+            release_json="$(gh api "repos/${UPSTREAM_REPO}/releases/tags/${INPUT_TAG}")"
+          else
+            release_json="$(gh api "repos/${UPSTREAM_REPO}/releases/latest")"
+          fi
+
+          tag="$(jq -r '.tag_name' <<<"$release_json")"
+          version="${tag#v}"
+          upstream_url="$(jq -r '.html_url' <<<"$release_json")"
+          upstream_name="$(jq -r '.name // .tag_name' <<<"$release_json")"
+
+          echo "Upstream target release: $tag ($upstream_name)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "upstream_url=$upstream_url" >> "$GITHUB_OUTPUT"
+          echo "upstream_name=$upstream_name" >> "$GITHUB_OUTPUT"
+
+          if [[ "$INPUT_FORCE" == "true" ]]; then
+            echo "Force rebuild enabled; proceeding."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${tag}" >/dev/null 2>&1; then
+            echo "Release ${tag} already exists on ${GITHUB_REPOSITORY}; nothing to do."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release ${tag} not yet published on ${GITHUB_REPOSITORY}; will build."
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build_bundle:
+    name: Build JS bundle (${{ needs.check_upstream.outputs.tag }})
+    needs: [check_upstream]
+    if: needs.check_upstream.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Fetch macOS 11 compat patcher from fork
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/apply-macos11-compat.mjs
+          path: fork-tools
+
+      - name: Save compat patcher
+        run: |
+          cp fork-tools/scripts/apply-macos11-compat.mjs "$RUNNER_TEMP/apply-macos11-compat.mjs"
+          rm -rf fork-tools
+
+      - name: Checkout upstream tag ${{ needs.check_upstream.outputs.tag }}
+        env:
+          TAG: ${{ needs.check_upstream.outputs.tag }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags --depth=1 upstream "refs/tags/${TAG}:refs/tags/${TAG}"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git -c checkout.workers=0 checkout --detach "refs/tags/${TAG}"
+
+      - name: Apply macOS 11 compatibility patches
+        run: node "$RUNNER_TEMP/apply-macos11-compat.mjs"
+
+      - name: Setup Vite+ toolchain
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install: "false"
+
+      - name: Install workspace dependencies (unfrozen for Electron 37)
+        run: vp install --no-frozen-lockfile --filter=t3... --filter=@t3tools/web... --filter=@t3tools/desktop... --filter=@t3tools/scripts...
+
+      - name: Align package versions to release version
+        run: node scripts/update-release-package-versions.ts "${{ needs.check_upstream.outputs.version }}"
+
+      - name: Build JS bundle
+        env:
+          T3CODE_TELEMETRY_CHANNEL: dev
+        run: |
+          set -euo pipefail
+          script="$(node -p "require('./package.json').scripts['build:desktop:bundle'] ? 'build:desktop:bundle' : 'build:desktop'")"
+          vp run "$script"
+
+      - name: Stage web asset manifest
+        run: |
+          manifest=apps/server/dist/client/.vite/manifest.json
+          if [[ -f "$manifest" ]]; then
+            cp "$manifest" apps/server/dist/client/vite-manifest.release.json
+          fi
+
+      - name: Upload JS bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: js-bundle
+          path: |
+            apps/server/dist
+            apps/desktop/dist-electron
+
+  build_mac:
+    name: Build macOS 11 (${{ matrix.arch }})
+    needs: [check_upstream, build_bundle]
+    if: needs.check_upstream.outputs.should_release == 'true'
+    runs-on: macos-15
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            rust_target: aarch64-apple-darwin
+            launch_check: true
+          - arch: x64
+            rust_target: x86_64-apple-darwin
+            launch_check: false
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - name: Fetch macOS 11 compat patcher from fork
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: scripts/apply-macos11-compat.mjs
+          path: fork-tools
+
+      - name: Save compat patcher
+        run: |
+          cp fork-tools/scripts/apply-macos11-compat.mjs "$RUNNER_TEMP/apply-macos11-compat.mjs"
+          rm -rf fork-tools
+
+      - name: Checkout upstream tag ${{ needs.check_upstream.outputs.tag }}
+        env:
+          TAG: ${{ needs.check_upstream.outputs.tag }}
+          GIT_TERMINAL_PROMPT: "0"
+        run: |
+          set -euo pipefail
+          git init .
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags --depth=1 upstream "refs/tags/${TAG}:refs/tags/${TAG}"
+          git sparse-checkout set --no-cone '/*' '!/.repos/'
+          git -c checkout.workers=0 checkout --detach "refs/tags/${TAG}"
+
+      - name: Apply macOS 11 compatibility patches
+        run: node "$RUNNER_TEMP/apply-macos11-compat.mjs"
+
+      - name: Ensure Rosetta for macOS x64 bytecode generation
+        if: matrix.arch == 'x64'
+        run: |
+          if [[ "$(uname -m)" == "arm64" ]] && ! /usr/bin/arch -x86_64 /usr/bin/true; then
+            sudo /usr/sbin/softwareupdate --install-rosetta --agree-to-license
+          fi
+
+      - name: Setup Vite+ toolchain
+        uses: ./.github/actions/setup-ci-deps
+        with:
+          install: "false"
+
+      - name: Install workspace dependencies (unfrozen for Electron 37)
+        run: vp install --no-frozen-lockfile --filter=@t3tools/desktop... --filter=t3... --filter=@t3tools/scripts...
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - name: Build resource monitor (MACOSX_DEPLOYMENT_TARGET=11.0)
+        run: cargo build --locked --release --manifest-path native/resource-monitor/Cargo.toml --target "${{ matrix.rust_target }}"
+
+      - name: Align package versions to release version
+        run: node scripts/update-release-package-versions.ts "${{ needs.check_upstream.outputs.version }}"
+
+      - name: Download JS bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: js-bundle
+          path: apps
+
+      - name: Restore web asset manifest
+        run: |
+          client=apps/server/dist/client
+          if [[ -f "$client/vite-manifest.release.json" ]]; then
+            mkdir -p "$client/.vite"
+            mv "$client/vite-manifest.release.json" "$client/.vite/manifest.json"
+          fi
+
+      - name: Build macOS 11 desktop DMG & ZIP
+        env:
+          T3CODE_DESKTOP_REUSE_RESOURCE_MONITOR: "true"
+        run: |
+          vp run dist:desktop:artifact \
+            --platform mac \
+            --target dmg \
+            --arch "${{ matrix.arch }}" \
+            --build-version "${{ needs.check_upstream.outputs.version }}" \
+            --skip-build \
+            --verbose
+
+      - name: Launch check (verify packaged Electron 37 app boots)
+        if: matrix.launch_check == true
+        run: |
+          set -euo pipefail
+          mount="$RUNNER_TEMP/desktop-launch-dmg"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$(ls "$GITHUB_WORKSPACE"/release/*.dmg)"
+          trap 'hdiutil detach "$mount" -force >/dev/null || true' EXIT
+          app=$(ls -d "$mount"/*.app)
+          min_ver=$(/usr/libexec/PlistBuddy -c "Print :LSMinimumSystemVersion" "$app/Contents/Info.plist")
+          echo "Verified LSMinimumSystemVersion=$min_ver"
+          if [[ "$min_ver" != "11.0" ]]; then
+            echo "::error::Expected LSMinimumSystemVersion=11.0, got $min_ver"
+            exit 1
+          fi
+          executable=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$app/Contents/Info.plist")
+          node scripts/smoke-desktop-app.ts \
+            --artifacts-dir "$RUNNER_TEMP/desktop-launch-check" \
+            --executable "$app/Contents/MacOS/$executable"
+
+      - name: Prepare release artifacts for upload
+        run: |
+          set -euo pipefail
+          if [[ "${{ matrix.arch }}" == "x64" && -f release/latest-mac.yml ]]; then
+            mv release/latest-mac.yml release/latest-mac-x64.yml
+          fi
+          ls -lh release/
+
+      - name: Upload macOS ${{ matrix.arch }} artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mac-${{ matrix.arch }}
+          path: |
+            release/*.dmg
+            release/*.zip
+            release/*.blockmap
+            release/latest-mac*.yml
+          if-no-files-found: error
+
+  publish_release:
+    name: Publish GitHub Release (${{ needs.check_upstream.outputs.tag }})
+    needs: [check_upstream, build_mac]
+    if: needs.check_upstream.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download macOS arm64 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: mac-arm64
+          path: release-assets
+
+      - name: Download macOS x64 artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: mac-x64
+          path: release-assets
+
+      - name: Merge latest-mac.yml manifests (arm64 + x64)
+        run: |
+          node - <<'EOF'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const dir = path.resolve("release-assets");
+          const armPath = path.join(dir, "latest-mac.yml");
+          const x64Path = path.join(dir, "latest-mac-x64.yml");
+          if (fs.existsSync(armPath) && fs.existsSync(x64Path)) {
+            const armText = fs.readFileSync(armPath, "utf8");
+            const x64Text = fs.readFileSync(x64Path, "utf8");
+            // Extract `files:` entries from x64 manifest and append to arm64 `files:` section
+            const extractFiles = (text) => {
+              const m = text.match(/^files:\r?\n((?:  .*\r?\n)+)/m);
+              return m ? m[1] : "";
+            };
+            const x64Files = extractFiles(x64Text);
+            if (x64Files) {
+              const merged = armText.replace(
+                /^(files:\r?\n(?:  .*\r?\n)+)/m,
+                `$1${x64Files}`,
+              );
+              fs.writeFileSync(armPath, merged, "utf8");
+              console.log("Merged latest-mac-x64.yml into latest-mac.yml");
+            }
+            fs.rmSync(x64Path, { force: true });
+          }
+          EOF
+          ls -lh release-assets/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check_upstream.outputs.tag }}
+          UPSTREAM_URL: ${{ needs.check_upstream.outputs.upstream_url }}
+          UPSTREAM_NAME: ${{ needs.check_upstream.outputs.upstream_name }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          if [[ "$INPUT_FORCE" == "true" ]]; then
+            gh release delete "$TAG" --yes --cleanup-tag || true
+          fi
+
+          cat > release-notes.md <<EOF
+          macOS 11 (Big Sur) compatible build of [${UPSTREAM_NAME}](${UPSTREAM_URL}) from \`${UPSTREAM_REPO}\`.
+
+          ### Compatibility Changes
+          - Built with **Electron ${ELECTRON_MACOS11_VERSION}** (last Electron major supporting macOS 11 Big Sur)
+          - \`LSMinimumSystemVersion\` set to \`11.0\` and native binaries compiled with \`MACOSX_DEPLOYMENT_TARGET=11.0\`
+          - macOS 26-only Apple Speech helper omitted (not supported on macOS 11)
+          - Auto-updater points to \`${GITHUB_REPOSITORY}\` so updates stay macOS 11 compatible
+
+          ### Installation on macOS 11 (Big Sur)
+          1. Download the DMG for your Mac:
+             - **Intel Mac**: \`*-x64.dmg\`
+             - **Apple Silicon (M1)**: \`*-arm64.dmg\`
+          2. Drag **T3 Code** into \`/Applications\`.
+          3. Because this community build is ad-hoc signed (not Apple-notarized), clear the quarantine attribute before first launch:
+             \`\`\`bash
+             xattr -cr "/Applications/T3 Code.app"
+             \`\`\`
+          EOF
+
+          gh release create "$TAG" release-assets/* \
+            --title "T3 Code ${TAG} (macOS 11 Big Sur)" \
+            --notes-file release-notes.md \
+            --latest
