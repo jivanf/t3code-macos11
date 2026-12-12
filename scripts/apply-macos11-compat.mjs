@@ -97,4 +97,31 @@ patchFile("apps/desktop/scripts/build-apple-speech.mjs", (content) => {
   );
 });
 
+// 5. Node 22 (bundled in Electron 37) accepts only a string path in
+//    module.enableCompileCache(dir), not the Node 24+ { directory, portable } options object.
+patchFile("scripts/lib/server-compile-cache.ts", (content) => {
+  let out = content;
+  out = out.replace(
+    /NodeModule\.enableCompileCache\(\{\s*directory,\s*portable:\s*true,?\s*\}\)/g,
+    "NodeModule.enableCompileCache(directory)",
+  );
+  out = out.replace(
+    /NodeModule\.enableCompileCache\(\{\s*directory:\s*prepared,\s*portable:\s*true,?\s*\}\)/g,
+    "NodeModule.enableCompileCache(prepared)",
+  );
+  return out;
+});
+
+// 6. Skip portable pre-built server compile cache during packaging on Electron 37 / Node 22
+//    (portable compile caches require Node 24+; runtime compile caching still works locally).
+patchFile("scripts/prepare-server-compile-cache.cjs", (content) => {
+  if (content.includes("macos11-compat")) {
+    return content;
+  }
+  return content.replace(
+    /module\.exports = async \(\{ appOutDir, electronPlatformName, arch, packager \}\) => \{/,
+    `module.exports = async ({ appOutDir, electronPlatformName, arch, packager }) => {\n  console.log("[server-compile-cache] Skipping portable cache generation on Electron 37 / Node 22 (macos11-compat)");\n  return;`,
+  );
+});
+
 console.log("[macos11-compat] All macOS 11 compatibility patches applied successfully.");
