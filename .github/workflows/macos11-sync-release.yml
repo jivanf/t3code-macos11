@@ -339,7 +339,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$INPUT_FORCE" == "true" ]]; then
-            gh release delete "$TAG" --yes --cleanup-tag || true
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
           fi
 
           cat > release-notes.md <<EOF
@@ -358,11 +358,13 @@ jobs:
           2. Drag **T3 Code** into \`/Applications\`.
           3. Because this community build is ad-hoc signed (not Apple-notarized), clear the quarantine attribute before first launch:
              \`\`\`bash
-             xattr -cr "/Applications/T3 Code.app"
+             xattr -cr /Applications/T3\ Code*.app
              \`\`\`
           EOF
 
           gh release create "$TAG" release-assets/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --target main \
             --title "T3 Code ${TAG} (macOS 11 Big Sur)" \
             --notes-file release-notes.md \
             --latest

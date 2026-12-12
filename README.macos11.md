@@ -23,7 +23,7 @@ Applied automatically to each upstream release tag by [`scripts/apply-macos11-co
 2. Open the DMG and drag **T3 Code** to `/Applications`.
 3. Since these builds are ad-hoc signed rather than Apple-notarized, clear Gatekeeper quarantine before first launch:
    ```bash
-   xattr -cr "/Applications/T3 Code.app"
+   xattr -cr /Applications/T3\ Code*.app
    ```
 
 ## Automatic Upstream Sync
