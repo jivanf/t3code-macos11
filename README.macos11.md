@@ -11,9 +11,11 @@ Upstream T3 Code ships with Electron 44+, which dropped support for macOS 11 (Bi
 Applied automatically to each upstream release tag by [`scripts/apply-macos11-compat.mjs`](scripts/apply-macos11-compat.mjs):
 
 1. **Electron `37.10.3`** (last Electron release with macOS 11 Big Sur support, bundling Chromium 138 and Node 22.x).
-2. **`LSMinimumSystemVersion: "11.0"`** in `Info.plist` and **`MACOSX_DEPLOYMENT_TARGET=11.0`** when compiling native binaries (`t3-resource-monitor`, native Node addons).
-3. **Skips the macOS 26-only Apple Speech helper** (`t3-apple-speech`), which requires Xcode 26 to compile and macOS 26 at runtime.
-4. **Fork-targeted auto-updates**: `electron-updater` checks this fork's GitHub Releases rather than upstream, preventing auto-updates from replacing the app with an incompatible macOS 13+ build.
+2. **T3 Connect enabled** using the official public relay & Clerk identifiers from `.env.example`.
+3. **Antigravity macOS 11 compatibility**: bundles [`libt3-macos11-shim.dylib`](scripts/macos11-security-shim.c) implementing macOS 12's `SecTrustCopyCertificateChain` via `SecTrustGetCertificateCount` + `SecTrustGetCertificateAtIndex`, and automatically ad-hoc re-signs and injects the shim into the Go 1.24+ `antigravity` binary on macOS 11 (Darwin < 21).
+4. **`LSMinimumSystemVersion: "11.0"`** in `Info.plist` and **`MACOSX_DEPLOYMENT_TARGET=11.0`** when compiling native binaries (`t3-resource-monitor`, native Node addons).
+5. **Skips the macOS 26-only Apple Speech helper** (`t3-apple-speech`), which requires Xcode 26 to compile and macOS 26 at runtime.
+6. **Seamless in-app auto-updates**: `electron-updater` checks this fork's GitHub Releases (with versions aligned to upstream), verifies the downloaded ZIP's SHA-512 hash, and atomically replaces the `.app` bundle on restart without Squirrel.Mac rejecting ad-hoc signatures.
 
 ## Installation on macOS 11 (Big Sur)
 

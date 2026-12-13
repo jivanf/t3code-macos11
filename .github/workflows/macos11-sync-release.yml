@@ -85,15 +85,18 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - name: Fetch macOS 11 compat patcher from fork
+      - name: Fetch macOS 11 compat files from fork
         uses: actions/checkout@v4
         with:
-          sparse-checkout: scripts/apply-macos11-compat.mjs
+          sparse-checkout: |
+            scripts/apply-macos11-compat.mjs
+            scripts/macos11-security-shim.c
           path: fork-tools
 
-      - name: Save compat patcher
+      - name: Save compat files
         run: |
           cp fork-tools/scripts/apply-macos11-compat.mjs "$RUNNER_TEMP/apply-macos11-compat.mjs"
+          cp fork-tools/scripts/macos11-security-shim.c "$RUNNER_TEMP/macos11-security-shim.c"
           rm -rf fork-tools
 
       - name: Checkout upstream tag ${{ needs.check_upstream.outputs.tag }}
@@ -107,6 +110,20 @@ jobs:
           git fetch --no-tags --depth=1 upstream "refs/tags/${TAG}:refs/tags/${TAG}"
           git sparse-checkout set --no-cone '/*' '!/.repos/'
           git -c checkout.workers=0 checkout --detach "refs/tags/${TAG}"
+          cp "$RUNNER_TEMP/macos11-security-shim.c" scripts/macos11-security-shim.c
+
+      - name: Load T3 Connect public config from .env.example
+        run: |
+          set -euo pipefail
+          for var in T3CODE_CLERK_PUBLISHABLE_KEY T3CODE_CLERK_JWT_TEMPLATE T3CODE_CLERK_CLI_OAUTH_CLIENT_ID T3CODE_RELAY_URL; do
+            val="$(sed -n "s|^${var}=||p" .env.example | head -n 1)"
+            if [[ -z "$val" ]]; then
+              echo "::error::Missing ${var} in .env.example"
+              exit 1
+            fi
+            echo "${var}=${val}" >> "$GITHUB_ENV"
+          done
+          echo "T3 Connect public config loaded."
 
       - name: Apply macOS 11 compatibility patches
         run: node "$RUNNER_TEMP/apply-macos11-compat.mjs"
@@ -164,15 +181,18 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
-      - name: Fetch macOS 11 compat patcher from fork
+      - name: Fetch macOS 11 compat files from fork
         uses: actions/checkout@v4
         with:
-          sparse-checkout: scripts/apply-macos11-compat.mjs
+          sparse-checkout: |
+            scripts/apply-macos11-compat.mjs
+            scripts/macos11-security-shim.c
           path: fork-tools
 
-      - name: Save compat patcher
+      - name: Save compat files
         run: |
           cp fork-tools/scripts/apply-macos11-compat.mjs "$RUNNER_TEMP/apply-macos11-compat.mjs"
+          cp fork-tools/scripts/macos11-security-shim.c "$RUNNER_TEMP/macos11-security-shim.c"
           rm -rf fork-tools
 
       - name: Checkout upstream tag ${{ needs.check_upstream.outputs.tag }}
@@ -186,6 +206,20 @@ jobs:
           git fetch --no-tags --depth=1 upstream "refs/tags/${TAG}:refs/tags/${TAG}"
           git sparse-checkout set --no-cone '/*' '!/.repos/'
           git -c checkout.workers=0 checkout --detach "refs/tags/${TAG}"
+          cp "$RUNNER_TEMP/macos11-security-shim.c" scripts/macos11-security-shim.c
+
+      - name: Load T3 Connect public config from .env.example
+        run: |
+          set -euo pipefail
+          for var in T3CODE_CLERK_PUBLISHABLE_KEY T3CODE_CLERK_JWT_TEMPLATE T3CODE_CLERK_CLI_OAUTH_CLIENT_ID T3CODE_RELAY_URL; do
+            val="$(sed -n "s|^${var}=||p" .env.example | head -n 1)"
+            if [[ -z "$val" ]]; then
+              echo "::error::Missing ${var} in .env.example"
+              exit 1
+            fi
+            echo "${var}=${val}" >> "$GITHUB_ENV"
+          done
+          echo "T3 Connect public config loaded."
 
       - name: Apply macOS 11 compatibility patches
         run: node "$RUNNER_TEMP/apply-macos11-compat.mjs"
@@ -256,6 +290,13 @@ jobs:
             echo "::error::Expected LSMinimumSystemVersion=11.0, got $min_ver"
             exit 1
           fi
+          shim="$app/Contents/Resources/macos11-shim/libt3-macos11-shim.dylib"
+          if [[ ! -f "$shim" ]]; then
+            echo "::error::Missing macOS 11 Security shim at $shim"
+            exit 1
+          fi
+          nm -gU "$shim" | grep -q "_SecTrustCopyCertificateChain"
+          echo "Verified macOS 11 Security shim exports _SecTrustCopyCertificateChain"
           executable=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$app/Contents/Info.plist")
           node scripts/smoke-desktop-app.ts \
             --artifacts-dir "$RUNNER_TEMP/desktop-launch-check" \
@@ -347,9 +388,11 @@ jobs:
 
           ### Compatibility Changes
           - Built with **Electron ${ELECTRON_MACOS11_VERSION}** (last Electron major supporting macOS 11 Big Sur)
+          - **T3 Connect** enabled (built with the official public relay & Clerk configuration from \`.env.example\`)
+          - **Antigravity sign-in & CLI compatibility**: includes a macOS 11 \`SecTrustCopyCertificateChain\` Security shim (\`libt3-macos11-shim.dylib\`) injected automatically on macOS 11
+          - **In-app auto-updates**: points to \`${GITHUB_REPOSITORY}\` and installs ad-hoc signed updates cleanly without Squirrel.Mac Developer ID signature rejections
           - \`LSMinimumSystemVersion\` set to \`11.0\` and native binaries compiled with \`MACOSX_DEPLOYMENT_TARGET=11.0\`
           - macOS 26-only Apple Speech helper omitted (not supported on macOS 11)
-          - Auto-updater points to \`${GITHUB_REPOSITORY}\` so updates stay macOS 11 compatible
 
           ### Installation on macOS 11 (Big Sur)
           1. Download the DMG for your Mac:
