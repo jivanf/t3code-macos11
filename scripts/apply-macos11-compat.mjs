@@ -172,21 +172,10 @@ patchFile("scripts/prepare-server-compile-cache.cjs", (content) => {
   );
 });
 
-// 7. Patch Antigravity CLI spawning for macOS 11 (Darwin < 21):
-//    - Ad-hoc re-sign the Go 1.24+ `antigravity` binary to clear Hardened Runtime
-//      (and update sibling `.install-complete.json` executable.bytes if present)
-//    - Inject `DYLD_INSERT_LIBRARIES` + `DYLD_FORCE_FLAT_NAMESPACE=1` pointing
-//      at `Contents/Resources/macos11-shim/libt3-macos11-shim.dylib`
-patchFile("apps/server/src/provider/antigravityAuthSupport.ts", (content) => {
-  if (content.includes("macos11AntigravityEnv")) {
-    return content;
-  }
-  const helperCode = `import * as NodeChildProcess from "node:child_process";
-import * as NodeFS from "node:fs";
+// Both Go tools need the same Security framework compatibility library.
+const shimResolver = `import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-
-const macos11PreparedBinaries = new Set<string>();
 
 function resolveMacos11ShimPath(): string | undefined {
   if (process.platform !== "darwin") return undefined;
@@ -212,7 +201,60 @@ function resolveMacos11ShimPath(): string | undefined {
     if (candidate && NodeFS.existsSync(candidate)) return candidate;
   }
   return undefined;
+}`;
+
+// Cover the temporary install probe, cached managed binaries and the tunnel.
+// Leave PATH and explicit overrides alone. Fail the release if upstream moves a launch site.
+function patchRelayLaunch(file, anchor, replacement) {
+  if (!fs.existsSync(path.join(repoRoot, file))) throw new Error("Missing relay source: " + file);
+  patchFile(file, (content) => {
+    if (content.includes("macos11RelayEnv")) return content;
+    if (content.split(anchor).length !== 2) throw new Error("Unexpected relay launch in " + file);
+    return content.replace(anchor, () => replacement);
+  });
 }
+
+patchRelayLaunch(
+  "packages/shared/src/relayClient.ts",
+  'ChildProcess.make(executablePath, ["version"], { stdin: "ignore", stderr: "ignore" })',
+  `ChildProcess.make(executablePath, ["version"], {
+        stdin: "ignore",
+        stderr: "ignore",
+        ...(executablePath.startsWith(managedRoot + path.sep)
+          ? { extendEnv: true, env: macos11RelayEnv() }
+          : {}),
+      })`,
+);
+patchFile("packages/shared/src/relayClient.ts", (content) => {
+  if (content.includes("export function macos11RelayEnv")) return content;
+  return `${shimResolver}
+
+export function macos11RelayEnv(): Record<string, string> {
+  const shim = resolveMacos11ShimPath();
+  return shim ? { DYLD_INSERT_LIBRARIES: shim, DYLD_FORCE_FLAT_NAMESPACE: "1" } : {};
+}
+
+${content}`;
+});
+patchRelayLaunch(
+  "apps/server/src/cloud/ManagedEndpointRuntime.ts",
+  "TUNNEL_TOKEN: config.connectorToken,",
+  `...(executable.source === "managed" ? RelayClient.macos11RelayEnv() : {}),
+                  TUNNEL_TOKEN: config.connectorToken,`,
+);
+
+// 7. Patch Antigravity CLI spawning for macOS 11 (Darwin < 21):
+//    - Ad-hoc re-sign the Go 1.24+ `antigravity` binary to clear Hardened Runtime
+//      (and update sibling `.install-complete.json` executable.bytes if present)
+//    - Inject `DYLD_INSERT_LIBRARIES` + `DYLD_FORCE_FLAT_NAMESPACE=1` pointing
+//      at `Contents/Resources/macos11-shim/libt3-macos11-shim.dylib`
+patchFile("apps/server/src/provider/antigravityAuthSupport.ts", (content) => {
+  if (content.includes("macos11AntigravityEnv")) {
+    return content;
+  }
+  const helperCode = `import * as NodeChildProcess from "node:child_process";
+${shimResolver}
+const macos11PreparedBinaries = new Set<string>();
 
 export function macos11AntigravityEnv(
   executablePath: string,

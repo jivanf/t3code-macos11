@@ -1,5 +1,21 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
+#include <string.h>
+
+// Go on Darwin reads executable_path from the apple vector immediately after
+// envp. unsetenv compacts envp before Go starts and hides that vector. Retire
+// the launcher's dyld settings in place so subprocesses don't inherit them.
+__attribute__((constructor))
+static void clearLauncherEnvironment(int argc, char **argv, char **envp) {
+    (void)argc;
+    (void)argv;
+    for (char **entry = envp; *entry != NULL; ++entry) {
+        if (strncmp(*entry, "DYLD_INSERT_LIBRARIES=", sizeof("DYLD_INSERT_LIBRARIES=") - 1) == 0 ||
+            strcmp(*entry, "DYLD_FORCE_FLAT_NAMESPACE=1") == 0) {
+            **entry = '_';
+        }
+    }
+}
 
 /*
  * macOS 11 (Big Sur) compatibility shim for SecTrustCopyCertificateChain,
